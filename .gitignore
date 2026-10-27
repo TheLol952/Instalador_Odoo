@@ -6,15 +6,21 @@ desktop.ini
 .env
 .env.*
 !.env.example
+secrets/
+*/secrets/
 
 # Entornos generados por el instalador
 */docker-compose.yml
+*/docker-compose.init.yml
 */Dockerfile
-*/.odoo-users.env
 */config/odoo.conf
 */odoo/
 */enterprise/
 */scripts/init-odoo-db.sh
+*/scripts/prepare-odoo-runtime.sh
+*/scripts/start-odoo.sh
+*/scripts/check-db-credentials.sh
+*/scripts/validate-config.sh
 
 # Archivos temporales y de editores
 *.log

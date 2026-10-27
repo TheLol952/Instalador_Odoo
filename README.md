@@ -1,15 +1,42 @@
 # Instalador de Odoo con Docker
 
-Este repositorio contiene un instalador interactivo para crear entornos de Odoo Community o Enterprise usando Docker y Docker Compose v2.
+Instalador interactivo para entornos aislados de Odoo Community o Enterprise con
+Docker Compose v2, PostgreSQL 15 y soporte para Odoo 18. Las contraseñas no pasan
+por la interpolación de Compose y pueden contener `$`, `#`, `@`, `!`, `%`, `&`,
+comillas, barras invertidas, `:` y otros símbolos. Se excluyen NUL, CR y LF porque
+las credenciales usadas por PostgreSQL y la configuración de Odoo son valores de
+una sola línea.
 
-## Requisitos
+## Causa raíz y solución
 
-- Ubuntu o Debian con `apt`
-- Acceso a `sudo`
-- Conexión a Internet
-- Para Odoo Enterprise, una cuenta y un token de GitHub con acceso al repositorio privado `odoo/enterprise`
+Compose interpola expresiones con `$` en el YAML y también procesa su archivo
+`.env`; las comillas simples del YAML no desactivan esa fase. El instalador anterior
+copiaba la contraseña a `.env`, `docker-compose.yml`, variables de entorno de tres
+servicios y `odoo.conf`. Una secuencia como `$g` podía convertirse en una variable
+vacía antes de llegar a PostgreSQL u Odoo.
 
-## Uso rápido
+La solución centraliza las credenciales en archivos locales bajo `secrets/`, con
+permisos restringidos, dentro de un directorio `700`, y excluidos de Git:
+
+- `secrets/postgres_password` es la única fuente de la contraseña de base.
+  PostgreSQL la consume mediante `POSTGRES_PASSWORD_FILE`.
+- Odoo y sus tareas auxiliares crean dentro del contenedor un `.pgpass` temporal.
+  Sólo se escapan `:` y `\`, como exige libpq; los bytes originales no cambian.
+- `secrets/odoo_master_password` se incorpora a una copia temporal y privada de
+  `odoo.conf`. Odoo 18 usa `RawConfigParser`, por lo que `%` no se interpola.
+- La contraseña, nombre y login del administrador inicial se montan únicamente
+  durante `odoo-init` mediante `docker-compose.init.yml` y se eliminan al terminar.
+- `.env` contiene exclusivamente valores no secretos y normalizados.
+
+La imagen oficial de PostgreSQL admite de forma nativa la variante `_FILE` para
+`POSTGRES_PASSWORD`. El puerto 5432 sólo se declara con `expose`; no se publica en
+el host. Odoo continúa ligado exclusivamente a `127.0.0.1`.
+
+## Requisitos y uso
+
+- Ubuntu o Debian con `apt` y acceso a `sudo`.
+- Conexión a Internet.
+- Para Enterprise, acceso autorizado al repositorio privado `odoo/enterprise`.
 
 ```bash
 git clone <URL-DEL-REPOSITORIO>
@@ -18,60 +45,112 @@ chmod +x OdooInstall.sh
 ./OdooInstall.sh
 ```
 
-El instalador solicitará la versión y edición de Odoo, los nombres del entorno y de la base de datos, el puerto local y las credenciales. También pedirá el nombre, usuario/correo y contraseña del administrador inicial. La contraseña del administrador es obligatoria porque no se imprime ni se conserva después de inicializar Odoo.
+El instalador genera contraseñas de 288 bits cuando se deja vacío el campo. Si se
+pega una contraseña externa, `read -s` y `printf '%s'` la conservan literalmente:
+no se usa `eval`, `source .env` ni expansión sin comillas.
 
-El instalador no crea usuarios adicionales. El nombre, el usuario/correo y la contraseña del administrador se pueden personalizar; estos valores se usan en `odoo-init` y después se eliminan de `.env`. El resumen final muestra únicamente el nombre y el usuario, nunca la contraseña.
+Antes de iniciar Odoo se ejecutan dos controles:
 
-Cada instalación se crea en una nueva carpeta dentro del directorio del instalador. La contraseña de PostgreSQL y la master password interna se guardan en `.env` o `config/odoo.conf`; estos archivos no deben subirse a Git. `.env` usa permisos `600` y `config/odoo.conf`, `640`.
+1. `scripts/validate-config.sh --init` comprueba archivos requeridos, permisos,
+   valores vacíos, CR/LF/NUL, referencias heredadas y `docker compose config
+   --quiet`, sin imprimir secretos.
+2. `credential-check` hace una conexión de sólo lectura (`SELECT 1`) con el secreto
+   configurado. Si un volumen existente conserva otra contraseña, el despliegue se
+   detiene. No cambia roles, contraseñas, bases ni volúmenes.
 
-PostgreSQL sólo se expone dentro de la red de Docker. Odoo se publica exclusivamente en `127.0.0.1`, de modo que debe colocarse detrás de Nginx u otro proxy inverso. Para Nginx, configura también:
+## Configurar una contraseña generada externamente
 
-```nginx
-client_max_body_size 100m;
-```
+Para una instalación nueva, simplemente péguela cuando el instalador la solicite.
+No agregue comillas ni duplique `$`.
 
-El gestor web de bases de datos y el listado de bases están deshabilitados. En modo de base única, `db_name` y `dbfilter` se limitan a la base configurada. En modo múltiple, el instalador solicita una lista explícita de nombres, genera un `dbfilter` restrictivo e inicializa cada base mediante `odoo-init`.
-
-## Qué realiza
-
-- Instala o actualiza Docker Engine y Docker Compose v2 desde el repositorio oficial de Docker.
-- Clona la rama seleccionada de Odoo Community.
-- Clona los módulos Enterprise cuando se selecciona esa edición.
-- Genera la configuración de PostgreSQL, Odoo y Docker Compose.
-- Inicializa las bases permitidas una sola vez, configura el administrador y levanta los contenedores.
-- Limita CPU, memoria, procesos y duración de las solicitudes de Odoo mediante valores editables en `.env`.
-- Rota los logs de Docker y comprueba la salud de PostgreSQL y Odoo.
-
-El servicio `odoo-init` es una tarea auxiliar de una sola ejecución. Crea las tablas
-iniciales de Odoo y configura el primer usuario administrador, pero no es necesario
-para operar el entorno después de instalarlo. El instalador lo coloca en el perfil
-`init`, lo ejecuta explícitamente y elimina su contenedor al terminar. Por eso los
-comandos normales de Compose no lo vuelven a iniciar. El código de Community y
-Enterprise se monta como solo lectura tanto en `odoo-init` como en `web`.
-
-> El script instala paquetes del sistema y configura Docker, por lo que solicitará permisos de administrador. Se recomienda revisarlo antes de ejecutarlo en un servidor de producción.
-
-## Después de instalar
-
-Dentro de la carpeta del entorno generado se pueden usar estos comandos:
+Para escribir un secreto de forma automatizada o migrar un entorno generado sin
+dejar el valor en el historial del shell, use una lectura silenciosa:
 
 ```bash
+cd /ruta/al/entorno
+umask 077
+IFS= read -rsp 'Contraseña PostgreSQL actual: ' DB_SECRET; printf '\n'
+printf '%s' "$DB_SECRET" > secrets/postgres_password
+unset DB_SECRET
+chgrp "$(id -g)" secrets/postgres_password
+chmod 640 secrets/postgres_password
+./scripts/validate-config.sh
+```
+
+Ese procedimiento acepta literalmente múltiples símbolos especiales. No use
+`echo`, no ponga la contraseña en la línea de comandos y no agregue comillas al
+archivo: las comillas serían parte de la contraseña.
+
+En un volumen ya inicializado, el archivo debe contener la contraseña que el rol
+de PostgreSQL **ya tiene**. Cambiar sólo el archivo no cambia el rol: la imagen
+oficial usa `POSTGRES_PASSWORD_FILE` para inicializar un `PGDATA` vacío, pero no
+reescribe credenciales en volúmenes existentes. Compruébelo así:
+
+```bash
+sudo docker compose up -d db
+sudo docker compose --profile tools run --rm credential-check
+```
+
+Una falla detiene el procedimiento. No siga con `web` hasta reconciliar la
+discrepancia con autorización.
+
+## Cambio autorizado de contraseña
+
+Una rotación requiere una operación coordinada, ventana de mantenimiento y copia
+de seguridad verificada:
+
+1. Detenga sólo el servicio `web`; no baje ni elimine el volumen.
+2. Cambie la contraseña del rol dentro de PostgreSQL mediante una sesión segura
+   (`\password nombre_del_rol` en `psql`). No incluya el valor en argumentos ni SQL
+   guardado en el historial.
+3. Escriba exactamente ese nuevo valor en `secrets/postgres_password` con el método
+   anterior, grupo `HOST_CONFIG_GID` y permisos `640`.
+4. Ejecute `./scripts/validate-config.sh` y luego `credential-check`.
+5. Sólo si ambos pasan, recree `web` con `sudo docker compose up -d --build web`.
+
+El instalador y los scripts nunca ejecutan esta rotación automáticamente. Si no hay
+autorización para modificar el rol existente, restaure en el archivo el secreto
+actual y deténgase.
+
+## Operación cotidiana
+
+```bash
+./scripts/validate-config.sh
 sudo docker compose ps
 sudo docker compose logs -f web
 sudo docker compose restart web
 ```
 
-`docker compose restart web` reinicia únicamente Odoo. `docker compose restart`
-reinicia Odoo y PostgreSQL, pero no `odoo-init`, porque su perfil permanece inactivo.
+Los volúmenes se llaman `<entorno>-db-data` y `<entorno>-web-data`. Mantenga el
+mismo `COMPOSE_PROJECT_NAME`. Nunca use `docker compose down -v` salvo que exista
+una decisión explícita de destruir el entorno.
 
-La base PostgreSQL y el filestore de Odoo se conservan en los volúmenes nombrados
-`<entorno>-db-data` y `<entorno>-web-data`. Un reinicio o una recreación normal de
-los contenedores no elimina esos volúmenes. No uses `docker compose down -v` salvo
-que realmente quieras borrar todos los datos del entorno. Mantén también el mismo
-`COMPOSE_PROJECT_NAME` de `.env`; cambiarlo puede hacer que Compose conecte volúmenes
-nuevos y el entorno parezca vacío.
+`odoo-init` está en el perfil `init` y en un override separado. No participa en
+reinicios normales. Sus secretos transitorios se borran después de la instalación;
+para volver a ejecutarlo se deben crear de nuevo explícitamente.
 
-Las credenciales del administrador se eliminan de `.env` al finalizar, por lo que
-`odoo-init` está diseñado para ejecutarse durante la instalación. Si se requiere una
-reinicialización administrativa, hay que proporcionar explícitamente esas variables
-de entorno durante esa ejecución.
+Para Nginx u otro proxy inverso, el backend sigue siendo local y puede utilizar:
+
+```nginx
+client_max_body_size 100m;
+```
+
+## Pruebas
+
+La prueba crea sólo archivos temporales y credenciales ficticias. Verifica la
+conversión reversible a `.pgpass`, la master password, la ausencia de secretos en
+el render de Compose y que no aparezca la advertencia de variables no definidas:
+
+```bash
+tests/test-special-passwords.sh
+```
+
+También puede inspeccionarse la configuración sin revelar valores:
+
+```bash
+./scripts/validate-config.sh
+sudo docker compose --profile tools run --rm credential-check
+```
+
+Ninguna de estas validaciones elimina bases, reinicializa PostgreSQL, modifica
+credenciales ni publica PostgreSQL en Internet.

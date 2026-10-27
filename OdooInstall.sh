@@ -26,10 +26,32 @@ dbify() {
 
 random_password() {
   if need_cmd openssl; then
-    openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 24
+    # 288 bits; base64 puede incluir +, / y =. No se filtran símbolos.
+    openssl rand -base64 36 | tr -d '\n'
   else
-    date +%s%N | sha256sum | head -c 24
+    date +%s%N | sha256sum | cut -d' ' -f1
   fi
+}
+
+write_secret() {
+  local destination="$1"
+  local value="$2"
+
+  if [ -z "$value" ]; then
+    echo "No se puede guardar un secreto vacío."
+    exit 1
+  fi
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    echo "Las contraseñas no pueden contener saltos de línea (LF/CR)."
+    exit 1
+  fi
+
+  umask 077
+  printf '%s' "$value" > "$destination"
+  # El directorio secrets/ es 700. El grupo permite que el UID no-root de
+  # Odoo lo lea mediante group_add aun cuando Compose use un bind mount.
+  chgrp "$(id -g)" "$destination"
+  chmod 640 "$destination"
 }
 
 port_in_use() {
@@ -114,6 +136,10 @@ sudo apt-get install -y ca-certificates curl gnupg lsb-release git openssl iprou
 # ------------------------
 read -rp "¿Qué versión de Odoo querés instalar? [19.0]: " ODOO_VERSION
 ODOO_VERSION="${ODOO_VERSION:-19.0}"
+if ! [[ "$ODOO_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+  echo "Versión de Odoo inválida. Usa el formato 18.0, 19.0, etc."
+  exit 1
+fi
 
 echo ""
 echo "Selecciona edición:"
@@ -291,7 +317,8 @@ echo ""
 echo ">> Creando estructura en:"
 echo "   ${PROJECT_ROOT}"
 
-mkdir -p config scripts enterprise
+mkdir -p config scripts enterprise secrets
+chmod 700 secrets
 
 # ------------------------
 # Clonar Odoo Core
@@ -321,10 +348,35 @@ if [ "$EDITION" = "2" ]; then
   if [ ! -d "${PROJECT_ROOT}/enterprise/.git" ]; then
     echo ">> Clonando Odoo Enterprise rama ${ODOO_VERSION}..."
     rm -rf enterprise
-    git clone -b "${ODOO_VERSION}" --depth=1 "https://${GITHUB_USER}:${GITHUB_TOKEN}@github.com/odoo/enterprise.git" enterprise
 
-    # Evita dejar el token guardado en el remote
-    git -C enterprise remote set-url origin "https://github.com/odoo/enterprise.git"
+    # GIT_ASKPASS evita colocar el token en la URL, argv, remote o salida.
+    GIT_TOKEN_FILE="${PROJECT_ROOT}/secrets/.github_token"
+    GIT_ASKPASS_FILE="${PROJECT_ROOT}/scripts/.git-askpass.sh"
+    write_secret "$GIT_TOKEN_FILE" "$GITHUB_TOKEN"
+    unset GITHUB_TOKEN
+    cat > "$GIT_ASKPASS_FILE" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  *Username*) printf '%s\n' "$GIT_AUTH_USER" ;;
+  *Password*) IFS= read -r token < "$GIT_AUTH_TOKEN_FILE" || true; printf '%s\n' "$token"; unset token ;;
+  *) exit 1 ;;
+esac
+EOF
+    chmod 700 "$GIT_ASKPASS_FILE"
+
+    if ! GIT_AUTH_USER="$GITHUB_USER" \
+      GIT_AUTH_TOKEN_FILE="$GIT_TOKEN_FILE" \
+      GIT_ASKPASS="$GIT_ASKPASS_FILE" \
+      GIT_TERMINAL_PROMPT=0 \
+      git clone -b "${ODOO_VERSION}" --depth=1 \
+        "https://github.com/odoo/enterprise.git" enterprise; then
+      rm -f -- "$GIT_TOKEN_FILE" "$GIT_ASKPASS_FILE"
+      echo "No fue posible clonar Enterprise con las credenciales proporcionadas."
+      exit 1
+    fi
+    rm -f -- "$GIT_TOKEN_FILE" "$GIT_ASKPASS_FILE"
+
   else
     echo "   - Ya existe ./enterprise, omitiendo clone."
   fi
@@ -333,7 +385,7 @@ else
 fi
 
 # ------------------------
-# Archivo .env
+# Archivo .env (sólo configuración no secreta)
 # ------------------------
 echo ""
 echo ">> Creando .env..."
@@ -344,12 +396,7 @@ PROJECT_SLUG=${PROJECT_SLUG}
 ODOO_VERSION=${ODOO_VERSION}
 ODOO_DB_NAME=${ODOO_DB_NAME}
 ODOO_DB_USER=${ODOO_DB_USER}
-ODOO_DB_PASSWORD=${ODOO_DB_PASSWORD}
 ODOO_HOST_PORT=${ODOO_HOST_PORT}
-ODOO_ADMIN_NAME=${ODOO_ADMIN_NAME}
-ODOO_ADMIN_LOGIN=${ODOO_ADMIN_LOGIN}
-ODOO_ADMIN_PASSWORD=${ODOO_ADMIN_PASSWORD}
-ODOO_MASTER_PASSWORD=${ODOO_MASTER_PASSWORD}
 ODOO_MULTI_DB=${ODOO_MULTI_DB}
 ODOO_DB_NAMES=${ODOO_DB_NAMES}
 ODOO_MEMORY_LIMIT=1g
@@ -361,17 +408,23 @@ EOF
 
 chmod 600 .env
 
+write_secret secrets/postgres_password "$ODOO_DB_PASSWORD"
+write_secret secrets/odoo_master_password "$ODOO_MASTER_PASSWORD"
+write_secret secrets/odoo_admin_name "$ODOO_ADMIN_NAME"
+write_secret secrets/odoo_admin_login "$ODOO_ADMIN_LOGIN"
+write_secret secrets/odoo_admin_password "$ODOO_ADMIN_PASSWORD"
+unset ODOO_DB_PASSWORD ODOO_MASTER_PASSWORD ODOO_ADMIN_PASSWORD
+
 # Las credenciales del administrador solo existen durante la inicialización.
 # Se purgan incluso si una etapa posterior termina con error.
 remove_admin_credentials() {
-  if [ -f "${PROJECT_ROOT}/.env" ]; then
-    sed -i \
-      -e '/^ODOO_ADMIN_PASSWORD=/d' \
-      -e '/^ODOO_ADMIN_NAME=/d' \
-      -e '/^ODOO_ADMIN_LOGIN=/d' \
-      "${PROJECT_ROOT}/.env"
-    chmod 600 "${PROJECT_ROOT}/.env"
-  fi
+  local secret_file
+  for secret_file in odoo_admin_password odoo_admin_name odoo_admin_login; do
+    if [ -f "${PROJECT_ROOT}/secrets/${secret_file}" ]; then
+      # El archivo ya está excluido de Git; se elimina sin imprimir su contenido.
+      rm -f -- "${PROJECT_ROOT}/secrets/${secret_file}"
+    fi
+  done
 }
 trap remove_admin_credentials EXIT
 trap 'exit 130' INT
@@ -419,12 +472,9 @@ echo ">> Creando config/odoo.conf..."
 
 cat > config/odoo.conf <<EOF
 [options]
-admin_passwd = ${ODOO_MASTER_PASSWORD}
-
 db_host = db
 db_port = 5432
 db_user = ${ODOO_DB_USER}
-db_password = ${ODOO_DB_PASSWORD}
 EOF
 
 if [ "$ODOO_MULTI_DB" = "false" ]; then
@@ -461,6 +511,83 @@ chgrp "$(id -g)" config/odoo.conf
 chmod 640 config/odoo.conf
 
 # ------------------------
+# Adaptador de secretos para Odoo/libpq
+# ------------------------
+echo ">> Creando scripts/prepare-odoo-runtime.sh..."
+
+cat > scripts/prepare-odoo-runtime.sh <<'EOF'
+#!/usr/bin/env bash
+# Este archivo se debe cargar con "source" para conservar PGPASSFILE.
+set -euo pipefail
+
+read_secret() {
+  local path="$1"
+  local label="$2"
+  local lines
+
+  if [ ! -f "$path" ] || [ ! -s "$path" ]; then
+    echo "Secreto requerido ausente o vacío: ${label}." >&2
+    return 1
+  fi
+  lines="$(awk 'END { print NR }' "$path")"
+  if [ "$lines" -ne 1 ]; then
+    echo "El secreto ${label} debe ocupar exactamente una línea." >&2
+    return 1
+  fi
+  if ! cmp -s "$path" <(LC_ALL=C tr -d '\000\r\n' < "$path"); then
+    echo "El secreto ${label} contiene NUL o saltos de línea no admitidos." >&2
+    return 1
+  fi
+
+  IFS= read -r SECRET_VALUE < "$path" || true
+  if [ -z "$SECRET_VALUE" ]; then
+    echo "El secreto ${label} está vacío." >&2
+    return 1
+  fi
+}
+
+umask 077
+RUNTIME_CONFIG="${ODOO_RUNTIME_CONFIG_PATH:-/tmp/odoo-runtime.conf}"
+RUNTIME_PGPASS="${ODOO_RUNTIME_PGPASS_PATH:-/tmp/odoo.pgpass}"
+BASE_CONFIG="${ODOO_BASE_CONFIG:-/etc/odoo/odoo.conf}"
+MASTER_SECRET="${ODOO_MASTER_PASSWORD_FILE:-/run/secrets/odoo_master_password}"
+DB_SECRET="${POSTGRES_PASSWORD_FILE:-/run/secrets/postgres_password}"
+
+cp "$BASE_CONFIG" "$RUNTIME_CONFIG"
+read_secret "$MASTER_SECRET" odoo_master_password
+printf '\nadmin_passwd = %s\n' "$SECRET_VALUE" >> "$RUNTIME_CONFIG"
+
+read_secret "$DB_SECRET" postgres_password
+PGPASS_PASSWORD="${SECRET_VALUE//\\/\\\\}"
+PGPASS_PASSWORD="${PGPASS_PASSWORD//:/\\:}"
+printf 'db:5432:*:%s:%s\n' "$ODOO_DB_USER" "$PGPASS_PASSWORD" > "$RUNTIME_PGPASS"
+chmod 600 "$RUNTIME_CONFIG" "$RUNTIME_PGPASS"
+
+export PGPASSFILE="$RUNTIME_PGPASS"
+export ODOO_RUNTIME_CONFIG="$RUNTIME_CONFIG"
+unset SECRET_VALUE PGPASS_PASSWORD
+EOF
+
+chmod +x scripts/prepare-odoo-runtime.sh
+
+echo ">> Creando scripts/start-odoo.sh..."
+
+cat > scripts/start-odoo.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+source /usr/local/bin/prepare-odoo-runtime.sh
+
+COMMAND=(odoo -c "$ODOO_RUNTIME_CONFIG")
+if [ "${ODOO_MULTI_DB:-false}" = "false" ]; then
+  COMMAND+=(-d "$ODOO_DB_NAME")
+fi
+exec "${COMMAND[@]}"
+EOF
+
+chmod +x scripts/start-odoo.sh
+
+# ------------------------
 # Script inicializador de DB Odoo
 # ------------------------
 echo ">> Creando scripts/init-odoo-db.sh..."
@@ -469,13 +596,11 @@ cat > scripts/init-odoo-db.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
+source /usr/local/bin/prepare-odoo-runtime.sh
 IFS=',' read -ra DATABASE_NAMES <<< "$ODOO_DB_NAMES"
 
-for REQUIRED_VARIABLE in ODOO_ADMIN_NAME ODOO_ADMIN_LOGIN ODOO_ADMIN_PASSWORD; do
-  if [ -z "${!REQUIRED_VARIABLE:-}" ]; then
-    echo "Falta la variable requerida ${REQUIRED_VARIABLE}; se cancela la inicialización."
-    exit 1
-  fi
+for ADMIN_SECRET in odoo_admin_name odoo_admin_login odoo_admin_password; do
+  read_secret "/run/secrets/${ADMIN_SECRET}" "$ADMIN_SECRET"
 done
 
 for DATABASE_NAME in "${DATABASE_NAMES[@]}"; do
@@ -490,8 +615,7 @@ try:
     conn = psycopg2.connect(
         host=os.environ["HOST"],
         dbname=os.environ["ODOO_DB_NAME"],
-        user=os.environ["USER"],
-        password=os.environ["PASSWORD"],
+        user=os.environ["ODOO_DB_USER"],
     )
     cur = conn.cursor()
     cur.execute("""
@@ -516,7 +640,7 @@ PY
 
   echo ">> Inicializando base Odoo '${DATABASE_NAME}' con módulo base..."
 
-  odoo -c /etc/odoo/odoo.conf \
+  odoo -c "$ODOO_RUNTIME_CONFIG" \
     -d "${DATABASE_NAME}" \
     -i base \
     --without-demo=all \
@@ -524,20 +648,22 @@ PY
 
   echo ">> Configurando el administrador de '${DATABASE_NAME}'..."
 
-  odoo shell -c /etc/odoo/odoo.conf -d "${DATABASE_NAME}" <<'PY'
-import os
+  odoo shell -c "$ODOO_RUNTIME_CONFIG" -d "${DATABASE_NAME}" <<'PY'
+from pathlib import Path
 
 admin = env.ref('base.user_admin', raise_if_not_found=False)
 
 if not admin:
     raise RuntimeError("No se encontró el usuario administrador base de Odoo")
 
-admin_login = os.environ.get('ODOO_ADMIN_LOGIN', 'admin')
+admin_name = Path('/run/secrets/odoo_admin_name').read_text()
+admin_login = Path('/run/secrets/odoo_admin_login').read_text()
+admin_password = Path('/run/secrets/odoo_admin_password').read_text()
 admin.write({
-    'name': os.environ.get('ODOO_ADMIN_NAME', 'Administrador'),
+    'name': admin_name,
     'login': admin_login,
     'email': admin_login,
-    'password': os.environ['ODOO_ADMIN_PASSWORD'],
+    'password': admin_password,
 })
 env.cr.commit()
 PY
@@ -547,6 +673,110 @@ echo ">> Bases permitidas inicializadas correctamente."
 EOF
 
 chmod +x scripts/init-odoo-db.sh
+
+# ------------------------
+# Prevalidación y comprobación de credenciales existentes
+# ------------------------
+echo ">> Creando validaciones previas..."
+
+cat > scripts/check-db-credentials.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+SECRET_PATH="${POSTGRES_PASSWORD_FILE:-/run/secrets/postgres_password}"
+if [ ! -s "$SECRET_PATH" ]; then
+  echo "ERROR: el secreto PostgreSQL está ausente o vacío." >&2
+  exit 1
+fi
+if [ "$(awk 'END { print NR }' "$SECRET_PATH")" -ne 1 ] || \
+   ! cmp -s "$SECRET_PATH" <(LC_ALL=C tr -d '\000\r\n' < "$SECRET_PATH"); then
+  echo "ERROR: el secreto PostgreSQL debe ser una sola línea sin NUL/CR/LF." >&2
+  exit 1
+fi
+
+IFS= read -r DB_PASSWORD < "$SECRET_PATH" || true
+ESCAPED_PASSWORD="${DB_PASSWORD//\\/\\\\}"
+ESCAPED_PASSWORD="${ESCAPED_PASSWORD//:/\\:}"
+umask 077
+printf '%s:5432:%s:%s:%s\n' \
+  "$PGHOST" "$PGDATABASE" "$PGUSER" "$ESCAPED_PASSWORD" > /tmp/credential-check.pgpass
+unset DB_PASSWORD ESCAPED_PASSWORD
+export PGPASSFILE=/tmp/credential-check.pgpass
+
+if ! psql --no-password --set=ON_ERROR_STOP=1 --tuples-only --no-align \
+  --command='SELECT 1' >/dev/null 2>/tmp/credential-check.err; then
+  echo "ERROR: PostgreSQL está activo, pero rechazó las credenciales configuradas." >&2
+  echo "El volumen puede haber sido inicializado con otra contraseña; no se modificó nada." >&2
+  echo "Verifica el secreto o realiza una rotación autorizada antes de continuar." >&2
+  exit 1
+fi
+
+echo "Credenciales PostgreSQL verificadas sin mostrar el secreto."
+EOF
+
+chmod +x scripts/check-db-credentials.sh
+
+cat > scripts/validate-config.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_DIR"
+CHECK_INIT=false
+if [ "${1:-}" = "--init" ]; then
+  CHECK_INIT=true
+elif [ "$#" -ne 0 ]; then
+  echo "Uso: $0 [--init]" >&2
+  exit 2
+fi
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+check_secret() {
+  local path="$1"
+  local label="$2"
+  local mode
+  [ -s "$path" ] || fail "falta el secreto no vacío ${label}."
+  [ "$(awk 'END { print NR }' "$path")" -eq 1 ] || \
+    fail "${label} debe ocupar exactamente una línea."
+  cmp -s "$path" <(LC_ALL=C tr -d '\000\r\n' < "$path") || \
+    fail "${label} contiene NUL o saltos de línea."
+  mode="$(stat -c '%a' "$path")"
+  [ "$mode" = 640 ] || fail "${label} debe tener permisos 640 (actual: ${mode})."
+  [ "$(stat -c '%g' "$path")" = "$EXPECTED_SECRET_GID" ] || \
+    fail "${label} no pertenece al grupo HOST_CONFIG_GID."
+}
+
+[ -f .env ] || fail "no existe .env."
+for key in COMPOSE_PROJECT_NAME PROJECT_SLUG ODOO_VERSION ODOO_DB_NAME \
+  ODOO_DB_USER ODOO_HOST_PORT ODOO_MULTI_DB ODOO_DB_NAMES HOST_CONFIG_GID; do
+  grep -Eq "^${key}=.+$" .env || fail "${key} falta o está vacío en .env."
+done
+EXPECTED_SECRET_GID="$(sed -n 's/^HOST_CONFIG_GID=//p' .env)"
+[[ "$EXPECTED_SECRET_GID" =~ ^[0-9]+$ ]] || fail "HOST_CONFIG_GID no es numérico."
+if grep -Eq '^(ODOO_DB_PASSWORD|POSTGRES_PASSWORD|ODOO_MASTER_PASSWORD|ODOO_ADMIN_PASSWORD)=' .env; then
+  fail ".env contiene una contraseña heredada; migra el valor a secrets/."
+fi
+
+check_secret secrets/postgres_password postgres_password
+check_secret secrets/odoo_master_password odoo_master_password
+
+COMPOSE_FILES=(-f docker-compose.yml)
+if [ "$CHECK_INIT" = true ]; then
+  for secret in odoo_admin_name odoo_admin_login odoo_admin_password; do
+    check_secret "secrets/${secret}" "$secret"
+  done
+  COMPOSE_FILES+=(-f docker-compose.init.yml)
+fi
+
+if grep -Eq '\$\{(ODOO_DB_PASSWORD|POSTGRES_PASSWORD|ODOO_MASTER_PASSWORD|ODOO_ADMIN_PASSWORD)' \
+  docker-compose.yml docker-compose.init.yml; then
+  fail "Compose intenta interpolar una contraseña."
+fi
+docker compose --env-file .env "${COMPOSE_FILES[@]}" config --quiet
+echo "Configuración validada; ningún secreto fue mostrado."
+EOF
+
+chmod +x scripts/validate-config.sh
 
 # ------------------------
 # docker-compose.yml
@@ -562,7 +792,9 @@ services:
     environment:
       POSTGRES_DB: "${ODOO_DB_NAME}"
       POSTGRES_USER: "${ODOO_DB_USER}"
-      POSTGRES_PASSWORD: "${ODOO_DB_PASSWORD}"
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - db-data:/var/lib/postgresql/data
     expose:
@@ -578,39 +810,24 @@ services:
         max-size: "20m"
         max-file: "5"
 
-  odoo-init:
-    build: .
-    container_name: "${PROJECT_SLUG}-init"
-    profiles: ["init"]
+  credential-check:
+    image: postgres:15
+    profiles: ["tools"]
     restart: "no"
     depends_on:
       db:
         condition: service_healthy
-    group_add:
-      - "${HOST_CONFIG_GID}"
     security_opt:
       - no-new-privileges:true
+    secrets:
+      - postgres_password
     volumes:
-      - web-data:/var/lib/odoo
-      - ./config/odoo.conf:/etc/odoo/odoo.conf:ro
-      - ./enterprise:/mnt/enterprise-addons:ro
-      - ./odoo/addons:/mnt/custom-addons:ro
-      - ./scripts/init-odoo-db.sh:/usr/local/bin/init-odoo-db.sh:ro
+      - ./scripts/check-db-credentials.sh:/usr/local/bin/check-db-credentials.sh:ro
     environment:
-      HOST: db
-      USER: "${ODOO_DB_USER}"
-      PASSWORD: "${ODOO_DB_PASSWORD}"
-      ODOO_DB_NAME: "${ODOO_DB_NAME}"
-      ODOO_DB_NAMES: "${ODOO_DB_NAMES}"
-      ODOO_ADMIN_NAME: "${ODOO_ADMIN_NAME:-}"
-      ODOO_ADMIN_LOGIN: "${ODOO_ADMIN_LOGIN:-}"
-      ODOO_ADMIN_PASSWORD: "${ODOO_ADMIN_PASSWORD:-}"
-    command: ["bash", "/usr/local/bin/init-odoo-db.sh"]
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "5"
+      PGHOST: db
+      PGDATABASE: "${ODOO_DB_NAME}"
+      PGUSER: "${ODOO_DB_USER}"
+    command: ["bash", "/usr/local/bin/check-db-credentials.sh"]
 
   web:
     build: .
@@ -625,6 +842,9 @@ services:
       - "${HOST_CONFIG_GID}"
     security_opt:
       - no-new-privileges:true
+    secrets:
+      - postgres_password
+      - odoo_master_password
     pids_limit: ${ODOO_PIDS_LIMIT}
     mem_limit: "${ODOO_MEMORY_LIMIT}"
     mem_reservation: "${ODOO_MEMORY_RESERVATION}"
@@ -634,25 +854,13 @@ services:
       - ./config/odoo.conf:/etc/odoo/odoo.conf:ro
       - ./enterprise:/mnt/enterprise-addons:ro
       - ./odoo/addons:/mnt/custom-addons:ro
+      - ./scripts/prepare-odoo-runtime.sh:/usr/local/bin/prepare-odoo-runtime.sh:ro
+      - ./scripts/start-odoo.sh:/usr/local/bin/start-odoo.sh:ro
     environment:
-      HOST: db
-      USER: "${ODOO_DB_USER}"
-      PASSWORD: "${ODOO_DB_PASSWORD}"
+      ODOO_DB_USER: "${ODOO_DB_USER}"
       ODOO_DB_NAME: "${ODOO_DB_NAME}"
-    command:
-      - odoo
-      - -c
-      - /etc/odoo/odoo.conf
-EOF
-
-if [ "$ODOO_MULTI_DB" = "false" ]; then
-  cat >> docker-compose.yml <<'EOF'
-      - -d
-      - "${ODOO_DB_NAME}"
-EOF
-fi
-
-cat >> docker-compose.yml <<'EOF'
+      ODOO_MULTI_DB: "${ODOO_MULTI_DB}"
+    command: ["bash", "/usr/local/bin/start-odoo.sh"]
     healthcheck:
       test:
         - CMD-SHELL
@@ -676,6 +884,62 @@ volumes:
     name: "${PROJECT_SLUG}-db-data"
   web-data:
     name: "${PROJECT_SLUG}-web-data"
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  odoo_master_password:
+    file: ./secrets/odoo_master_password
+EOF
+
+echo ">> Creando docker-compose.init.yml..."
+
+cat > docker-compose.init.yml <<'EOF'
+services:
+  odoo-init:
+    build: .
+    container_name: "${PROJECT_SLUG}-init"
+    profiles: ["init"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    group_add:
+      - "${HOST_CONFIG_GID}"
+    security_opt:
+      - no-new-privileges:true
+    secrets:
+      - postgres_password
+      - odoo_master_password
+      - odoo_admin_name
+      - odoo_admin_login
+      - odoo_admin_password
+    volumes:
+      - web-data:/var/lib/odoo
+      - ./config/odoo.conf:/etc/odoo/odoo.conf:ro
+      - ./enterprise:/mnt/enterprise-addons:ro
+      - ./odoo/addons:/mnt/custom-addons:ro
+      - ./scripts/prepare-odoo-runtime.sh:/usr/local/bin/prepare-odoo-runtime.sh:ro
+      - ./scripts/init-odoo-db.sh:/usr/local/bin/init-odoo-db.sh:ro
+    environment:
+      HOST: db
+      ODOO_DB_USER: "${ODOO_DB_USER}"
+      ODOO_DB_NAME: "${ODOO_DB_NAME}"
+      ODOO_DB_NAMES: "${ODOO_DB_NAMES}"
+    command: ["bash", "/usr/local/bin/init-odoo-db.sh"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+secrets:
+  odoo_admin_name:
+    file: ./secrets/odoo_admin_name
+  odoo_admin_login:
+    file: ./secrets/odoo_admin_login
+  odoo_admin_password:
+    file: ./secrets/odoo_admin_password
 EOF
 
 # ------------------------
@@ -685,10 +949,13 @@ echo ""
 echo ">> Levantando servicios..."
 
 validate_port "$ODOO_HOST_PORT"
+./scripts/validate-config.sh --init
 sudo docker compose -f docker-compose.yml up -d db
-sudo docker compose --env-file .env -f docker-compose.yml run --rm --build odoo-init
+sudo docker compose -f docker-compose.yml --profile tools run --rm credential-check
+sudo docker compose --env-file .env -f docker-compose.yml -f docker-compose.init.yml \
+  --profile init run --rm --build odoo-init
 remove_admin_credentials
-unset ODOO_ADMIN_PASSWORD
+./scripts/validate-config.sh
 validate_port "$ODOO_HOST_PORT"
 sudo docker compose -f docker-compose.yml up -d --build web
 
@@ -711,8 +978,8 @@ echo "============================================================"
 echo "La contraseña es la que ingresaste y no se muestra ni se conserva."
 
 echo ""
-echo "La contraseña de base de datos permanece protegida en .env y odoo.conf."
-echo "Las credenciales iniciales del administrador fueron eliminadas de .env."
+echo "Las contraseñas persistentes permanecen protegidas en secrets/."
+echo "Las credenciales transitorias del administrador fueron eliminadas de secrets/."
 echo ""
 echo "Comandos útiles:"
 echo "   cd ${PROJECT_ROOT}"
