@@ -159,10 +159,32 @@ read -rp "Nombre único interno del entorno para Docker [${PROJECT_FOLDER_NAME}]
 PROJECT_SLUG="${PROJECT_SLUG:-$PROJECT_FOLDER_NAME}"
 PROJECT_SLUG="$(slugify "$PROJECT_SLUG")"
 
-DEFAULT_DB_NAME="$(dbify "$PROJECT_SLUG")"
-read -rp "Nombre de la base de datos inicial [${DEFAULT_DB_NAME}]: " ODOO_DB_NAME
-ODOO_DB_NAME="${ODOO_DB_NAME:-$DEFAULT_DB_NAME}"
-ODOO_DB_NAME="$(dbify "$ODOO_DB_NAME")"
+echo ""
+echo "¿Cómo quieres instalar Odoo?"
+echo "  1) Una sola base con inicialización"
+echo "  2) Varias bases con inicialización"
+echo "  3) Sin base inicial (para restaurar o migrar)"
+read -rp "Opción [1/2/3] [1]: " DATABASE_OPTION
+ODOO_MULTI_DB=false
+ODOO_DB_NAME=""
+ODOO_DB_NAMES=""
+case "${DATABASE_OPTION:-1}" in
+  1) ;;
+  2|3) ODOO_MULTI_DB=true ;;
+  *) echo "Opción inválida: $DATABASE_OPTION"; exit 1 ;;
+esac
+
+if [ "$DATABASE_OPTION" != "3" ]; then
+  DEFAULT_DB_NAME="$(dbify "$PROJECT_SLUG")"
+  read -rp "Nombre de la base de datos inicial [${DEFAULT_DB_NAME}]: " ODOO_DB_NAME
+  ODOO_DB_NAME="$(dbify "${ODOO_DB_NAME:-$DEFAULT_DB_NAME}")"
+  if [ -z "$ODOO_DB_NAME" ] || [ "$ODOO_DB_NAME" = postgres ] ||
+     [ "$ODOO_DB_NAME" = template0 ] || [ "$ODOO_DB_NAME" = template1 ]; then
+    echo "Nombre de base de datos inválido o reservado."
+    exit 1
+  fi
+  ODOO_DB_NAMES="$ODOO_DB_NAME"
+fi
 
 DEFAULT_DB_USER="odoo_$(dbify "$PROJECT_SLUG")"
 read -rp "Usuario PostgreSQL/Odoo DB [${DEFAULT_DB_USER}]: " ODOO_DB_USER
@@ -181,20 +203,22 @@ read -rp "Puerto local para publicar Odoo detrás de Nginx [${DEFAULT_ODOO_PORT}
 ODOO_HOST_PORT="${ODOO_HOST_PORT:-$DEFAULT_ODOO_PORT}"
 validate_port "$ODOO_HOST_PORT"
 
-read -rp "Nombre del primer usuario administrador [Administrador]: " ODOO_ADMIN_NAME
-ODOO_ADMIN_NAME="${ODOO_ADMIN_NAME:-Administrador}"
+if [ -n "$ODOO_DB_NAME" ]; then
+  read -rp "Nombre del primer usuario administrador [Administrador]: " ODOO_ADMIN_NAME
+  ODOO_ADMIN_NAME="${ODOO_ADMIN_NAME:-Administrador}"
 
-read -rp "Usuario/correo del primer usuario administrador [admin]: " ODOO_ADMIN_LOGIN
-ODOO_ADMIN_LOGIN="${ODOO_ADMIN_LOGIN:-admin}"
+  read -rp "Usuario/correo del primer usuario administrador [admin]: " ODOO_ADMIN_LOGIN
+  ODOO_ADMIN_LOGIN="${ODOO_ADMIN_LOGIN:-admin}"
 
-while true; do
-  read -rsp "Contraseña inicial del administrador de Odoo (obligatoria): " ODOO_ADMIN_PASSWORD
-  echo ""
-  if [ -n "$ODOO_ADMIN_PASSWORD" ]; then
-    break
-  fi
-  echo "La contraseña no puede quedar vacía; no se mostrará ni se conservará después de inicializar."
-done
+  while true; do
+    read -rsp "Contraseña inicial del administrador de Odoo (obligatoria): " ODOO_ADMIN_PASSWORD
+    echo ""
+    if [ -n "$ODOO_ADMIN_PASSWORD" ]; then
+      break
+    fi
+    echo "La contraseña no puede quedar vacía; no se mostrará ni se conservará después de inicializar."
+  done
+fi
 
 read -rsp "Master password interna de Odoo [auto-generar]: " ODOO_MASTER_PASSWORD
 echo ""
@@ -202,47 +226,33 @@ if [ -z "$ODOO_MASTER_PASSWORD" ]; then
   ODOO_MASTER_PASSWORD="$(random_password)"
 fi
 
-echo ""
-read -rp "¿Este Odoo utilizará varias bases de datos? [s/N]: " MULTI_DB_OPTION
-MULTI_DB_OPTION="${MULTI_DB_OPTION:-n}"
+if [ "$DATABASE_OPTION" = "2" ]; then
+  echo ""
+  read -rp "Bases adicionales para inicializar ahora, separadas por comas [ninguna]: " INITIAL_DATABASES_INPUT
+  IFS=',' read -ra REQUESTED_DATABASES <<< "$INITIAL_DATABASES_INPUT"
+  declare -a INITIAL_DATABASES=("$ODOO_DB_NAME")
+  for REQUESTED_DATABASE in "${REQUESTED_DATABASES[@]}"; do
+    NORMALIZED_DATABASE="$(dbify "$REQUESTED_DATABASE")"
+    if [ -z "$NORMALIZED_DATABASE" ] || [ "$NORMALIZED_DATABASE" = postgres ] ||
+       [ "$NORMALIZED_DATABASE" = template0 ] || [ "$NORMALIZED_DATABASE" = template1 ]; then
+      echo "La lista contiene un nombre de base inválido o reservado."
+      exit 1
+    fi
 
-case "$MULTI_DB_OPTION" in
-  s|S|si|SI|sí|SÍ|y|Y|yes|YES)
-    ODOO_MULTI_DB="true"
-    echo "Ingresa las bases permitidas separadas por comas."
-    read -rp "Bases permitidas [${ODOO_DB_NAME}]: " ALLOWED_DATABASES_INPUT
-    ALLOWED_DATABASES_INPUT="${ALLOWED_DATABASES_INPUT:-$ODOO_DB_NAME}"
-
-    IFS=',' read -ra REQUESTED_DATABASES <<< "$ALLOWED_DATABASES_INPUT"
-    declare -a ALLOWED_DATABASES=("$ODOO_DB_NAME")
-    for REQUESTED_DATABASE in "${REQUESTED_DATABASES[@]}"; do
-      NORMALIZED_DATABASE="$(dbify "$REQUESTED_DATABASE")"
-      if [ -z "$NORMALIZED_DATABASE" ]; then
-        echo "La lista contiene un nombre de base inválido."
-        exit 1
-      fi
-
-      DATABASE_ALREADY_LISTED="false"
-      for EXISTING_DATABASE in "${ALLOWED_DATABASES[@]}"; do
-        if [ "$NORMALIZED_DATABASE" = "$EXISTING_DATABASE" ]; then
-          DATABASE_ALREADY_LISTED="true"
-          break
-        fi
-      done
-      if [ "$DATABASE_ALREADY_LISTED" = "false" ]; then
-        ALLOWED_DATABASES+=("$NORMALIZED_DATABASE")
+    DATABASE_ALREADY_LISTED="false"
+    for EXISTING_DATABASE in "${INITIAL_DATABASES[@]}"; do
+      if [ "$NORMALIZED_DATABASE" = "$EXISTING_DATABASE" ]; then
+        DATABASE_ALREADY_LISTED="true"
+        break
       fi
     done
+    if [ "$DATABASE_ALREADY_LISTED" = "false" ]; then
+      INITIAL_DATABASES+=("$NORMALIZED_DATABASE")
+    fi
+  done
 
-    ODOO_DB_NAMES="$(IFS=,; echo "${ALLOWED_DATABASES[*]}")"
-    ODOO_DBFILTER="^($(IFS='|'; echo "${ALLOWED_DATABASES[*]}"))$"
-    ;;
-  *)
-    ODOO_MULTI_DB="false"
-    ODOO_DB_NAMES="$ODOO_DB_NAME"
-    ODOO_DBFILTER="^${ODOO_DB_NAME}$"
-    ;;
-esac
+  ODOO_DB_NAMES="$(IFS=,; echo "${INITIAL_DATABASES[*]}")"
+fi
 
 # ------------------------
 # Instalar Docker + Compose v2
@@ -410,9 +420,11 @@ chmod 600 .env
 
 write_secret secrets/postgres_password "$ODOO_DB_PASSWORD"
 write_secret secrets/odoo_master_password "$ODOO_MASTER_PASSWORD"
-write_secret secrets/odoo_admin_name "$ODOO_ADMIN_NAME"
-write_secret secrets/odoo_admin_login "$ODOO_ADMIN_LOGIN"
-write_secret secrets/odoo_admin_password "$ODOO_ADMIN_PASSWORD"
+if [ -n "$ODOO_DB_NAME" ]; then
+  write_secret secrets/odoo_admin_name "$ODOO_ADMIN_NAME"
+  write_secret secrets/odoo_admin_login "$ODOO_ADMIN_LOGIN"
+  write_secret secrets/odoo_admin_password "$ODOO_ADMIN_PASSWORD"
+fi
 unset ODOO_DB_PASSWORD ODOO_MASTER_PASSWORD ODOO_ADMIN_PASSWORD
 
 # Las credenciales del administrador solo existen durante la inicialización.
@@ -480,11 +492,12 @@ EOF
 if [ "$ODOO_MULTI_DB" = "false" ]; then
   cat >> config/odoo.conf <<EOF
 db_name = ${ODOO_DB_NAME}
-dbfilter = ${ODOO_DBFILTER}
+dbfilter = ^${ODOO_DB_NAME}$
+list_db = False
 EOF
 else
   cat >> config/odoo.conf <<EOF
-dbfilter = ${ODOO_DBFILTER}
+list_db = True
 EOF
 fi
 
@@ -497,7 +510,6 @@ http_interface = 0.0.0.0
 http_port = 8069
 
 proxy_mode = True
-list_db = False
 without_demo = all
 
 limit_time_cpu = 600
@@ -747,9 +759,16 @@ check_secret() {
 }
 
 [ -f .env ] || fail "no existe .env."
-for key in COMPOSE_PROJECT_NAME PROJECT_SLUG ODOO_VERSION ODOO_DB_NAME \
-  ODOO_DB_USER ODOO_HOST_PORT ODOO_MULTI_DB ODOO_DB_NAMES HOST_CONFIG_GID; do
+for key in COMPOSE_PROJECT_NAME PROJECT_SLUG ODOO_VERSION \
+  ODOO_DB_USER ODOO_HOST_PORT HOST_CONFIG_GID; do
   grep -Eq "^${key}=.+$" .env || fail "${key} falta o está vacío en .env."
+done
+grep -Eq '^ODOO_MULTI_DB=(true|false)$' .env || fail "ODOO_MULTI_DB debe ser true o false."
+for key in ODOO_DB_NAME ODOO_DB_NAMES; do
+  grep -q "^${key}=" .env || fail "${key} falta en .env."
+  if [ "$CHECK_INIT" = true ] || grep -qx 'ODOO_MULTI_DB=false' .env; then
+    grep -Eq "^${key}=.+$" .env || fail "${key} está vacío en .env."
+  fi
 done
 EXPECTED_SECRET_GID="$(sed -n 's/^HOST_CONFIG_GID=//p' .env)"
 [[ "$EXPECTED_SECRET_GID" =~ ^[0-9]+$ ]] || fail "HOST_CONFIG_GID no es numérico."
@@ -790,7 +809,7 @@ services:
     container_name: "${PROJECT_SLUG}-db"
     restart: unless-stopped
     environment:
-      POSTGRES_DB: "${ODOO_DB_NAME}"
+      POSTGRES_DB: "${ODOO_DB_NAME:-postgres}"
       POSTGRES_USER: "${ODOO_DB_USER}"
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
     secrets:
@@ -825,7 +844,7 @@ services:
       - ./scripts/check-db-credentials.sh:/usr/local/bin/check-db-credentials.sh:ro
     environment:
       PGHOST: db
-      PGDATABASE: "${ODOO_DB_NAME}"
+      PGDATABASE: "${ODOO_DB_NAME:-postgres}"
       PGUSER: "${ODOO_DB_USER}"
     command: ["bash", "/usr/local/bin/check-db-credentials.sh"]
 
@@ -949,13 +968,19 @@ echo ""
 echo ">> Levantando servicios..."
 
 validate_port "$ODOO_HOST_PORT"
-./scripts/validate-config.sh --init
+if [ -n "$ODOO_DB_NAME" ]; then
+  ./scripts/validate-config.sh --init
+else
+  ./scripts/validate-config.sh
+fi
 sudo docker compose -f docker-compose.yml up -d db
 sudo docker compose -f docker-compose.yml --profile tools run --rm credential-check
-sudo docker compose --env-file .env -f docker-compose.yml -f docker-compose.init.yml \
-  --profile init run --rm --build odoo-init
-remove_admin_credentials
-./scripts/validate-config.sh
+if [ -n "$ODOO_DB_NAME" ]; then
+  sudo docker compose --env-file .env -f docker-compose.yml -f docker-compose.init.yml \
+    --profile init run --rm --build odoo-init
+  remove_admin_credentials
+  ./scripts/validate-config.sh
+fi
 validate_port "$ODOO_HOST_PORT"
 sudo docker compose -f docker-compose.yml up -d --build web
 
@@ -964,22 +989,21 @@ echo "✅ Listo."
 echo "   Entorno: ${PROJECT_SLUG}"
 echo "   Carpeta: ${PROJECT_ROOT}"
 echo "   Odoo:    http://localhost:${ODOO_HOST_PORT}"
-echo "   DB inicial: ${ODOO_DB_NAME}"
-echo "   Multi DB:   ${ODOO_MULTI_DB}"
-echo "   Usuario interno Odoo inicial: ${ODOO_ADMIN_LOGIN}"
-
-echo ""
-echo "============================================================"
-echo " ADMINISTRADOR DE ODOO"
-echo "============================================================"
-printf 'Nombre:     %s\n' "$ODOO_ADMIN_NAME"
-printf 'Usuario:    %s\n' "$ODOO_ADMIN_LOGIN"
-echo "============================================================"
-echo "La contraseña es la que ingresaste y no se muestra ni se conserva."
+echo "   Bases inicializadas: ${ODOO_DB_NAMES:-ninguna}"
+if [ "$ODOO_MULTI_DB" = "true" ]; then
+  echo "   Gestor de bases: http://localhost:${ODOO_HOST_PORT}/web/database/manager"
+  echo "   Archivo de la contraseña maestra: secrets/odoo_master_password"
+fi
+if [ -n "$ODOO_DB_NAME" ]; then
+  echo ""
+  echo " ADMINISTRADOR INICIAL DE ODOO"
+  printf 'Nombre:     %s\n' "$ODOO_ADMIN_NAME"
+  printf 'Usuario:    %s\n' "$ODOO_ADMIN_LOGIN"
+  echo "La contraseña es la que ingresaste y no se muestra ni se conserva."
+fi
 
 echo ""
 echo "Las contraseñas persistentes permanecen protegidas en secrets/."
-echo "Las credenciales transitorias del administrador fueron eliminadas de secrets/."
 echo ""
 echo "Comandos útiles:"
 echo "   cd ${PROJECT_ROOT}"
@@ -988,5 +1012,3 @@ echo "   sudo docker compose logs -f web"
 echo "   sudo docker compose restart web"
 echo "   sudo docker compose restart"
 echo ""
-echo "El servicio odoo-init solo se ejecuta durante la instalación."
-echo "No se incluye en los comandos normales porque usa el perfil 'init'."

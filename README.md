@@ -49,11 +49,28 @@ El instalador genera contraseñas de 288 bits cuando se deja vacío el campo. Si
 pega una contraseña externa, `read -s` y `printf '%s'` la conservan literalmente:
 no se usa `eval`, `source .env` ni expansión sin comillas.
 
-Antes de iniciar Odoo se ejecutan dos controles:
+### Modos de base de datos
 
-1. `scripts/validate-config.sh --init` comprueba archivos requeridos, permisos,
+1. **Una sola base con inicialización.** Crea la base inicial y limita Odoo a esa base.
+2. **Varias bases con inicialización.** Crea la base inicial y, si se indican,
+   bases adicionales. El selector descubre automáticamente las bases de Odoo
+   que se creen o restauren después en el PostgreSQL del entorno.
+3. **Sin base inicial.** Arranca Odoo y PostgreSQL sin crear una base de
+   aplicación. Abre `http://localhost:<puerto>/web/database/manager` y selecciona
+   **Restore Database** para importar un respaldo compatible con la versión
+   instalada. Usa la contraseña maestra guardada en `secrets/odoo_master_password`.
+
+Para corregir un entorno multibase ya instalado, edita su `config/odoo.conf`,
+elimina las líneas `db_name` y `dbfilter` si existen, y cambia `list_db` a
+`True`. Comprueba que su `.env` tenga `ODOO_MULTI_DB=true` y aplica los cambios
+con `sudo docker compose up -d --force-recreate web`.
+
+Antes de iniciar Odoo se ejecutan dos controles.
+
+1. `scripts/validate-config.sh` comprueba archivos requeridos, permisos,
    valores vacíos, CR/LF/NUL, referencias heredadas y `docker compose config
-   --quiet`, sin imprimir secretos.
+   --quiet`, sin imprimir secretos. Los modos con inicialización también
+   ejecutan la variante `--init` para comprobar las credenciales transitorias.
 2. `credential-check` hace una conexión de sólo lectura (`SELECT 1`) con el secreto
    configurado. Si un volumen existente conserva otra contraseña, el despliegue se
    detiene. No cambia roles, contraseñas, bases ni volúmenes.
