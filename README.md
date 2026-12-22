@@ -1,7 +1,7 @@
 # Instalador de Odoo con Docker
 
 Instalador interactivo para entornos aislados de Odoo Community o Enterprise con
-Docker Compose v2, PostgreSQL 15 y soporte para Odoo 18. Las contraseñas no pasan
+Docker Compose v2, PostgreSQL 15 y Odoo 19.0 por defecto. Las contraseñas no pasan
 por la interpolación de Compose y pueden contener `$`, `#`, `@`, `!`, `%`, `&`,
 comillas, barras invertidas, `:` y otros símbolos. Se excluyen NUL, CR y LF porque
 las credenciales usadas por PostgreSQL y la configuración de Odoo son valores de
@@ -65,7 +65,38 @@ elimina las líneas `db_name` y `dbfilter` si existen, y cambia `list_db` a
 `True`. Comprueba que su `.env` tenga `ODOO_MULTI_DB=true` y aplica los cambios
 con `sudo docker compose up -d --force-recreate web`.
 
-Antes de iniciar Odoo se ejecutan dos controles.
+### Permisos de los montajes
+
+El instalador prepara los archivos en Linux antes de iniciar PostgreSQL.
+En WSL conviene instalar en el sistema de archivos de Ubuntu, donde se
+conservan los modos y grupos POSIX. Compose añade el grupo `HOST_CONFIG_GID`
+al usuario de Odoo. Se usa el grupo primario del instalador y, si es GID 0,
+se crea o reutiliza el grupo de sistema `odoo-bind`.
+
+Los cuatro scripts montados y los directorios de módulos reciben modo `750`.
+Los archivos de módulos reciben `640` o `750` si el propietario ya podía
+ejecutarlos. Los montajes siguen siendo de solo lectura. La reparación omite
+entradas ocultas y deja intactos `.env`, `secrets/` y `config/odoo.conf`.
+Guarda las credenciales fuera de los árboles de módulos. Si detecta enlaces
+o una ACL que tendría que modificar, se detiene e indica la ruta.
+
+Después de actualizar módulos en un entorno generado con esta versión,
+ejecuta desde su raíz como propietario del proyecto
+
+```bash
+./scripts/permissions.sh repair &&
+  ./scripts/validate-config.sh &&
+  ./scripts/permissions.sh web &&
+  sudo docker compose up -d --force-recreate web
+```
+
+Para revisar los modos sin modificarlos usa `./scripts/permissions.sh check`.
+La opción `web` construye la imagen y comprueba el acceso efectivo con Python
+en un contenedor temporal sin dependencias. La instalación con base inicial
+también ejecuta la opción `init` antes de eliminar los secretos transitorios.
+Un reinicio directo con Compose omite estos controles.
+
+El instalador también valida la configuración y las credenciales.
 
 1. `scripts/validate-config.sh` comprueba archivos requeridos, permisos,
    valores vacíos, CR/LF/NUL, referencias heredadas y `docker compose config

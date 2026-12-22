@@ -46,11 +46,10 @@ write_secret() {
     exit 1
   fi
 
-  umask 077
-  printf '%s' "$value" > "$destination"
+  (umask 077; printf '%s' "$value" > "$destination")
   # El directorio secrets/ es 700. El grupo permite que el UID no-root de
   # Odoo lo lea mediante group_add aun cuando Compose use un bind mount.
-  chgrp "$(id -g)" "$destination"
+  chgrp "$HOST_CONFIG_GID" "$destination"
   chmod 640 "$destination"
 }
 
@@ -129,7 +128,7 @@ cd "${PROJECT_ROOT}"
 # ------------------------
 echo ">> Instalando dependencias base..."
 sudo apt-get update -y
-sudo apt-get install -y ca-certificates curl gnupg lsb-release git openssl iproute2
+sudo apt-get install -y ca-certificates curl gnupg lsb-release git openssl iproute2 python3
 
 # ------------------------
 # Preguntas al usuario
@@ -314,7 +313,7 @@ if ! sudo docker info >/dev/null 2>&1; then
   echo "Settings > Resources > WSL Integration > Ubuntu-24.04"
   echo ""
   echo "Luego vuelve a ejecutar:"
-  echo "sudo docker compose up -d --build"
+  echo "Ejecuta nuevamente el instalador."
   exit 1
 fi
 
@@ -327,6 +326,13 @@ echo ""
 echo ">> Creando estructura en:"
 echo "   ${PROJECT_ROOT}"
 
+umask 077
+HOST_CONFIG_GID="$(id -g)"
+if [ "$HOST_CONFIG_GID" = 0 ]; then
+  groupadd --system --force odoo-bind
+  HOST_CONFIG_GID="$(getent group odoo-bind | cut -d: -f3)"
+  [[ "$HOST_CONFIG_GID" =~ ^[1-9][0-9]*$ ]] || exit 1
+fi
 mkdir -p config scripts enterprise secrets
 chmod 700 secrets
 
@@ -413,7 +419,8 @@ ODOO_MEMORY_LIMIT=1g
 ODOO_MEMORY_RESERVATION=400m
 ODOO_CPU_LIMIT=1.50
 ODOO_PIDS_LIMIT=300
-HOST_CONFIG_GID=$(id -g)
+HOST_CONFIG_GID=$HOST_CONFIG_GID
+ODOO_EDITION=$EDITION_NAME
 EOF
 
 chmod 600 .env
@@ -519,7 +526,7 @@ max_cron_threads = 1
 log_level = info
 EOF
 
-chgrp "$(id -g)" config/odoo.conf
+chgrp "$HOST_CONFIG_GID" config/odoo.conf
 chmod 640 config/odoo.conf
 
 # ------------------------
@@ -580,7 +587,8 @@ export ODOO_RUNTIME_CONFIG="$RUNTIME_CONFIG"
 unset SECRET_VALUE PGPASS_PASSWORD
 EOF
 
-chmod +x scripts/prepare-odoo-runtime.sh
+chgrp "$HOST_CONFIG_GID" scripts/prepare-odoo-runtime.sh
+chmod 750 scripts/prepare-odoo-runtime.sh
 
 echo ">> Creando scripts/start-odoo.sh..."
 
@@ -597,7 +605,8 @@ fi
 exec "${COMMAND[@]}"
 EOF
 
-chmod +x scripts/start-odoo.sh
+chgrp "$HOST_CONFIG_GID" scripts/start-odoo.sh
+chmod 750 scripts/start-odoo.sh
 
 # ------------------------
 # Script inicializador de DB Odoo
@@ -684,7 +693,8 @@ done
 echo ">> Bases permitidas inicializadas correctamente."
 EOF
 
-chmod +x scripts/init-odoo-db.sh
+chgrp "$HOST_CONFIG_GID" scripts/init-odoo-db.sh
+chmod 750 scripts/init-odoo-db.sh
 
 # ------------------------
 # Prevalidación y comprobación de credenciales existentes
@@ -726,7 +736,118 @@ fi
 echo "Credenciales PostgreSQL verificadas sin mostrar el secreto."
 EOF
 
-chmod +x scripts/check-db-credentials.sh
+chgrp "$HOST_CONFIG_GID" scripts/check-db-credentials.sh
+chmod 750 scripts/check-db-credentials.sh
+
+cat > scripts/bind-permissions.py <<'EOF'
+import os
+import stat
+import sys
+from pathlib import Path
+
+action, gid_text, edition = sys.argv[1:]
+gid = int(gid_text)
+probe = action in ("web", "init")
+if action not in ("repair", "check", "web", "init"):
+    sys.exit("Acción de permisos desconocida")
+
+
+def fail(path, reason):
+    sys.exit(f"ERROR de permisos en {path}: {reason}. Grupo esperado {gid}. "
+             "Revise propietario, ACL y montaje. Ejecute scripts/permissions.sh repair como propietario.")
+
+
+def inspect(path, directory=False, script=False):
+    info = path.lstat()
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            fail(path, "se requiere un directorio real")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        fail(path, "se requiere un archivo regular sin enlaces")
+    if probe:
+        if not os.access(path, os.R_OK | (os.X_OK if directory or script else 0)):
+            fail(path, f"acceso denegado a UID {os.geteuid()}, grupos {os.getgroups()}")
+        return
+    mode = stat.S_IMODE(info.st_mode)
+    expected = 0o750 if directory or script or mode & 0o100 else 0o640
+    if action == "repair":
+        if info.st_gid != gid or mode != expected:
+            if "system.posix_acl_access" in os.listxattr(path):
+                fail(path, "ACL personalizada, ajuste manual necesario")
+            if info.st_gid != gid:
+                os.chown(path, -1, gid, follow_symlinks=False)
+            path.chmod(expected)
+            info = path.lstat()
+            mode = stat.S_IMODE(info.st_mode)
+    if info.st_gid != gid or mode != expected:
+        fail(path, f"modo {mode:o}, GID {info.st_gid}, se requiere modo {expected:o}")
+
+
+def walk(path):
+    inspect(path, directory=True)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                walk(Path(entry.path))
+            else:
+                inspect(Path(entry.path))
+
+
+try:
+    if probe:
+        if os.geteuid() == 0 or gid not in [os.getegid(), *os.getgroups()]:
+            fail("Odoo", f"UID {os.geteuid()} o grupos incorrectos")
+        scripts = Path("/usr/local/bin")
+        names = ["prepare-odoo-runtime", "start-odoo" if action == "web" else "init-odoo-db"]
+        enterprise, custom = Path("/mnt/enterprise-addons"), Path("/mnt/custom-addons")
+        secrets = ["postgres_password", "odoo_master_password"]
+        if action == "init":
+            secrets.extend(["odoo_admin_name", "odoo_admin_login", "odoo_admin_password"])
+        for path in ["/etc/odoo/odoo.conf", *("/run/secrets/" + s for s in secrets)]:
+            if not os.access(path, os.R_OK):
+                fail(path, "sin lectura")
+    else:
+        for parent in ("odoo", "scripts"):
+            if Path(parent).is_symlink():
+                fail(parent, "enlace simbólico")
+        scripts = Path("scripts")
+        names = ["prepare-odoo-runtime", "start-odoo", "init-odoo-db", "check-db-credentials"]
+        enterprise, custom = Path("enterprise"), Path("odoo/addons")
+    for name in names:
+        inspect(scripts / (name + ".sh"), script=True)
+    walk(enterprise)
+    walk(custom)
+    if edition == "enterprise":
+        inspect(enterprise / "web_enterprise/__manifest__.py")
+except OSError as exc:
+    fail(exc.filename, exc.strerror)
+EOF
+
+cat > scripts/permissions.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+gid="$(sed -n 's/^HOST_CONFIG_GID=//p' .env)"
+edition="$(sed -n 's/^ODOO_EDITION=//p' .env)"
+[[ "$gid" =~ ^[0-9]+$ ]] || { echo "HOST_CONFIG_GID inválido" >&2; exit 1; }
+case "${1:-check}" in
+  repair|check) python3 -I scripts/bind-permissions.py "${1:-check}" "$gid" "$edition" ;;
+  web|init)
+    files=(-f docker-compose.yml)
+    service=web
+    if [ "$1" = init ]; then
+      files+=(-f docker-compose.init.yml --profile init)
+      service=odoo-init
+    fi
+    sudo docker compose --env-file .env "${files[@]}" run --rm -T --no-deps --build \
+      --entrypoint python3 "$service" -I - "$1" "$gid" "$edition" < scripts/bind-permissions.py
+    ;;
+  *) echo "Uso: $0 [repair|check|web|init]" >&2; exit 2 ;;
+esac
+EOF
+chmod 700 scripts/permissions.sh
 
 cat > scripts/validate-config.sh <<'EOF'
 #!/usr/bin/env bash
@@ -791,11 +912,12 @@ if grep -Eq '\$\{(ODOO_DB_PASSWORD|POSTGRES_PASSWORD|ODOO_MASTER_PASSWORD|ODOO_A
   docker-compose.yml docker-compose.init.yml; then
   fail "Compose intenta interpolar una contraseña."
 fi
+./scripts/permissions.sh check
 docker compose --env-file .env "${COMPOSE_FILES[@]}" config --quiet
 echo "Configuración validada; ningún secreto fue mostrado."
 EOF
 
-chmod +x scripts/validate-config.sh
+chmod 700 scripts/validate-config.sh
 
 # ------------------------
 # docker-compose.yml
@@ -831,6 +953,8 @@ services:
 
   credential-check:
     image: postgres:15
+    group_add:
+      - "${HOST_CONFIG_GID}"
     profiles: ["tools"]
     restart: "no"
     depends_on:
@@ -968,21 +1092,24 @@ echo ""
 echo ">> Levantando servicios..."
 
 validate_port "$ODOO_HOST_PORT"
+./scripts/permissions.sh repair
 if [ -n "$ODOO_DB_NAME" ]; then
   ./scripts/validate-config.sh --init
+  ./scripts/permissions.sh init
 else
   ./scripts/validate-config.sh
 fi
+./scripts/permissions.sh web
 sudo docker compose -f docker-compose.yml up -d db
 sudo docker compose -f docker-compose.yml --profile tools run --rm credential-check
 if [ -n "$ODOO_DB_NAME" ]; then
   sudo docker compose --env-file .env -f docker-compose.yml -f docker-compose.init.yml \
-    --profile init run --rm --build odoo-init
+    --profile init run --rm odoo-init
   remove_admin_credentials
   ./scripts/validate-config.sh
 fi
 validate_port "$ODOO_HOST_PORT"
-sudo docker compose -f docker-compose.yml up -d --build web
+sudo docker compose -f docker-compose.yml up -d web
 
 echo ""
 echo "✅ Listo."

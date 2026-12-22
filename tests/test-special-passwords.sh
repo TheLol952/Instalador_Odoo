@@ -90,8 +90,8 @@ printf '%s' "$FAKE_DB_PASSWORD" > "$TEST_DIR/compose/secrets/odoo_admin_password
 chgrp "$(id -g)" "$TEST_DIR/compose/secrets/"*
 chmod 640 "$TEST_DIR/compose/secrets/"*
 printf '%s\n' \
-  'COMPOSE_PROJECT_NAME=special-password-test' \
-  'PROJECT_SLUG=special-password-test' \
+  "COMPOSE_PROJECT_NAME=special-password-test-$$-$RANDOM" \
+  "PROJECT_SLUG=special-password-test-$$-$RANDOM" \
   'ODOO_VERSION=18.0' \
   'ODOO_DB_NAME=test_db' \
   'ODOO_DB_USER=test_user' \
@@ -105,6 +105,51 @@ printf '%s\n' \
 printf 'HOST_CONFIG_GID=%s\n' "$(id -g)" >> "$TEST_DIR/compose/.env"
 printf '%s\n' 'FROM odoo:18.0' > "$TEST_DIR/compose/Dockerfile"
 printf '%s\n' '[options]' > "$TEST_DIR/compose/config/odoo.conf"
+chmod 640 "$TEST_DIR/compose/config/odoo.conf"
+
+for file in bind-permissions.py permissions.sh prepare-odoo-runtime.sh start-odoo.sh \
+  init-odoo-db.sh check-db-credentials.sh; do
+  extract_heredoc "cat > scripts/$file <<'EOF'" "$TEST_DIR/compose/scripts/$file"
+done
+(
+  cd "$TEST_DIR/compose"
+  umask 077
+  echo ODOO_EDITION=enterprise >> .env
+  mkdir -p enterprise/{.git,web_enterprise} "odoo/addons/mod uno"
+  touch enterprise/.git/config enterprise/web_enterprise/__manifest__.py "odoo/addons/mod uno/test.py"
+  chmod 700 enterprise odoo/addons
+  chmod 750 scripts/prepare-odoo-runtime.sh
+  chmod 600 scripts/start-odoo.sh
+  if ./scripts/permissions.sh check > error.log 2>&1; then exit 1; fi
+  grep -q start-odoo.sh error.log
+  ./scripts/permissions.sh repair
+  ./scripts/permissions.sh repair
+  ./scripts/permissions.sh check
+  for path in scripts/start-odoo.sh enterprise enterprise/web_enterprise "odoo/addons/mod uno"; do
+    test "$(stat -c %a "$path")" = 750
+  done
+  test "$(stat -c %a enterprise/web_enterprise/__manifest__.py)" = 640
+  test "$(stat -c %a "odoo/addons/mod uno/test.py")" = 640
+  test "$(stat -c %a enterprise/.git/config)" = 600
+  ln -s ../secrets/postgres_password enterprise/link
+  if ./scripts/permissions.sh repair > error.log 2>&1; then exit 1; fi
+  grep -q enterprise/link error.log
+  unlink enterprise/link
+  test "$(stat -c %a secrets/postgres_password)" = 640
+  if [ -n "${TEST_ODOO_IMAGE:-}" ]; then
+    printf 'services:\n  web:\n    image: %s\n  odoo-init:\n    image: %s\n' \
+      "$TEST_ODOO_IMAGE" "$TEST_ODOO_IMAGE" > test.yml
+    for action in web init; do
+      service=web
+      if [ "$action" = init ]; then service=odoo-init; fi
+      docker compose -f docker-compose.yml -f docker-compose.init.yml -f test.yml \
+        --profile init run --pull never --rm -T --no-deps --entrypoint python3 \
+        "$service" -I - "$action" "$(id -g)" enterprise < scripts/bind-permissions.py
+    done
+    docker compose -f docker-compose.yml -f docker-compose.init.yml -f test.yml \
+      --profile init down -v
+  fi
+)
 
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   extract_heredoc "cat > scripts/validate-config.sh <<'EOF'" \
